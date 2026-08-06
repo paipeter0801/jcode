@@ -406,3 +406,39 @@ fn ordinary_wrapped_commands_still_run_immediately() {
         "gate became noisy on normal work: {noisy:#?}"
     );
 }
+
+#[test]
+fn redirect_to_dev_null_is_not_blocked() {
+    // This is the single most common false positive: redirecting stderr or
+    // stdout to /dev/null must never be classified as catastrophic.
+    for command in [
+        "echo hello > /dev/null",
+        "cat file.txt 2>/dev/null",
+        "source ~/.cargo/env 2>/dev/null",
+        "npm test > /dev/null 2>&1",
+        "cargo build 2>&1 > /dev/null",
+    ] {
+        assert!(
+            level(command).runs_immediately(),
+            "{command:?} should run immediately, got {:?}",
+            level(command)
+        );
+    }
+}
+
+#[test]
+fn glob_inside_working_directory_in_destructive_command_runs_immediately() {
+    // `rm -f src/*.rs` inside the project is routine cleanup.
+    let ctx = ctx();
+    for command in [
+        "rm -f src/*.bak",
+        "rm -rf build/*",
+        "rm -f *.tmp",
+    ] {
+        assert!(
+            assess(command, &ctx).level.runs_immediately(),
+            "{command:?} should run immediately, got {:?}",
+            assess(command, &ctx).level
+        );
+    }
+}

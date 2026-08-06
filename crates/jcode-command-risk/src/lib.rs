@@ -307,11 +307,19 @@ fn assess_segment(tokens: &[Token], ctx: &RiskContext, findings: &mut Vec<RiskFi
         return;
     }
 
-    let mut targets: Vec<&Token> = tokens
-        .iter()
-        .skip(1)
-        .filter(|t| !t.is_flag() && !t.is_operator)
-        .collect();
+    // For non-destructive commands, only the redirect targets matter: `echo
+    // hello > out.txt` truncates out.txt but `hello` is just an argument, not a
+    // deletion target. Evaluating all arguments as potential targets produces
+    // false positives like `source ~/.cargo/env 2>/dev/null`.
+    let mut targets: Vec<&Token> = if triggered {
+        tokens
+            .iter()
+            .skip(1)
+            .filter(|t| !t.is_flag() && !t.is_operator)
+            .collect()
+    } else {
+        Vec::new()
+    };
     targets.extend(redirect_targets.iter().copied());
 
     // A destructive command fed by a pipe takes its operands from the previous

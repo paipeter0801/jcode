@@ -142,6 +142,13 @@ pub fn is_catastrophic_target(path: &Path, ctx: &RiskContext) -> bool {
     if PROTECTED_SYSTEM_PATHS.iter().any(|p| path == Path::new(p)) {
         return true;
     }
+    // /dev/null, /dev/stdout, /dev/stderr are safe redirect targets that live
+    // inside the recursively-protected /dev. Exclude them before the recursive
+    // check so `> /dev/null` is not classified as catastrophic.
+    let safe_dev_targets: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr"];
+    if safe_dev_targets.iter().any(|p| path == Path::new(p)) {
+        return false;
+    }
     if SYSTEM_PATHS_PROTECTED_RECURSIVELY
         .iter()
         .any(|p| path.starts_with(p))
@@ -193,13 +200,24 @@ pub fn classify_target(
                 target: Some(raw.to_string()),
             });
         }
-        return Some(RiskFinding {
-            level: RiskLevel::Confirm,
-            reason: "target contains a glob, so the exact set of affected files \
-                     is not known before execution"
-                .to_string(),
-            target: Some(raw.to_string()),
-        });
+        // A glob inside the working directory is routine: `rm -f src/*.rs` or
+        // `cat docs/*.md` are normal agent operations whose footprint stays
+        // inside the project. Only escalate when we cannot bound it.
+        let inside_cwd = ctx
+            .working_dir
+            .as_ref()
+            .is_some_and(|cwd| expanded.starts_with(normalize(cwd)));
+        if !inside_cwd {
+            return Some(RiskFinding {
+                level: RiskLevel::Confirm,
+                reason: "target contains a glob outside the working directory, so the \
+                         exact set of affected files is not known before execution"
+                    .to_string(),
+                target: Some(raw.to_string()),
+            });
+        }
+        // Glob inside cwd: no finding (safe).
+        return None;
     }
 
     // Check the resolved path first: `$HOME` expands to a protected path and
@@ -238,6 +256,15 @@ pub fn classify_target(
                 .to_string(),
             target: Some(expanded.display().to_string()),
         });
+    }
+
+    // /dev/null, /dev/stdout, /dev/stderr are safe sinks: redirecting to them
+    // destroys nothing. Return early so they never reach the outside-cwd check.
+    if expanded == Path::new("/dev/null")
+        || expanded == Path::new("/dev/stdout")
+        || expanded == Path::new("/dev/stderr")
+    {
+        return None;
     }
 
     let inside_cwd = ctx

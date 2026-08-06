@@ -217,3 +217,40 @@ fn ordinary_config_files_remain_editable() {
         assert!(is_catastrophic_target(Path::new(path), &ctx), "{path}");
     }
 }
+
+#[test]
+fn dev_null_is_not_catastrophic() {
+    // `> /dev/null` and `2>/dev/null` are the most common redirect targets.
+    // They must not be blocked, or nearly every piped command is unusable.
+    let ctx = ctx();
+    assert!(!is_catastrophic_target(Path::new("/dev/null"), &ctx));
+    assert!(!is_catastrophic_target(Path::new("/dev/stdout"), &ctx));
+    assert!(!is_catastrophic_target(Path::new("/dev/stderr"), &ctx));
+    // But /dev/sda and other device nodes are still catastrophic.
+    assert!(is_catastrophic_target(Path::new("/dev/sda"), &ctx));
+    assert!(is_catastrophic_target(Path::new("/dev/mmcblk0"), &ctx));
+}
+
+#[test]
+fn glob_inside_working_directory_is_not_escalated() {
+    // `rm -f src/*.rs` inside the project is routine. The gate must not
+    // interrupt normal globbing that stays inside the working directory.
+    let ctx = ctx();
+    for raw in ["src/*.rs", "*.md", "./docs/*", "/home/u/proj/**/*.test.ts"] {
+        let expanded = expand(raw, &ctx);
+        assert_eq!(
+            classify_target(&expanded, raw, true, &ctx),
+            None,
+            "{raw:?} should not produce a finding (glob inside cwd)"
+        );
+    }
+}
+
+#[test]
+fn glob_outside_working_directory_still_requires_confirmation() {
+    let ctx = ctx();
+    let raw = "/home/u/other-project/*.rs";
+    let expanded = expand(raw, &ctx);
+    let finding = classify_target(&expanded, raw, true, &ctx).expect("finding");
+    assert_eq!(finding.level, RiskLevel::Confirm);
+}
