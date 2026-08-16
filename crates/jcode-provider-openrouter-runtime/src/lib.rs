@@ -913,6 +913,27 @@ impl OpenRouterProvider {
         matches!(profile_id, Some(id) if id.eq_ignore_ascii_case("zai"))
     }
 
+    /// GLM-5.3+ models accept the top-level `reasoning_effort` request field
+    /// with a restricted vocabulary (low/high/max only; thinking cannot be
+    /// disabled) on any OpenAI-compatible gateway that serves them (Z.AI
+    /// coding, bigmodel.cn, opencode-zen, ...).
+    fn model_is_glm_three_rung_family(model: &str) -> bool {
+        jcode_provider_core::is_glm_three_rung_model(model)
+    }
+
+    /// Does this runtime accept the GLM restricted `reasoning_effort` ladder
+    /// for the active model? Model-family check (never for real OpenRouter,
+    /// which uses unified reasoning), gated by an explicit `false` override.
+    pub(crate) fn supports_glm_reasoning_effort(&self) -> bool {
+        if self.reasoning_effort_support == Some(false) {
+            return false;
+        }
+        !Self::profile_supports_unified_reasoning(
+            self.profile_id.as_deref(),
+            self.send_openrouter_headers,
+        ) && Self::model_is_glm_three_rung_family(&self.model_snapshot())
+    }
+
     /// DeepSeek-family models accept the DeepSeek-style top-level
     /// `reasoning_effort` request field regardless of which OpenAI-compatible
     /// gateway serves them (issue #352: profiles like opencode-go serve
@@ -979,6 +1000,7 @@ impl OpenRouterProvider {
     pub(crate) fn supports_any_reasoning_effort(&self) -> bool {
         self.supports_deepseek_reasoning_effort()
             || self.supports_openai_reasoning_effort()
+            || self.supports_glm_reasoning_effort()
             || Self::profile_supports_unified_reasoning(
                 self.profile_id.as_deref(),
                 self.send_openrouter_headers,
@@ -988,6 +1010,8 @@ impl OpenRouterProvider {
     pub(crate) fn normalize_reasoning_effort_for_self(&self, effort: &str) -> Option<String> {
         if self.supports_deepseek_reasoning_effort() {
             Self::normalize_reasoning_effort(effort)
+        } else if self.supports_glm_reasoning_effort() {
+            Self::normalize_glm_reasoning_effort(effort)
         } else if self.supports_openai_reasoning_effort() {
             Self::normalize_openai_reasoning_effort(effort)
         } else {
@@ -1062,6 +1086,43 @@ impl OpenRouterProvider {
                     other
                 ));
                 None
+            }
+        }
+    }
+
+    /// GLM-5.3+ vocabulary: thinking is always on, so `none` is not a rung and
+    /// older rungs (`medium`) are gone. Snap unsupported values to the closest
+    /// rung instead of rejecting: `none`/`minimal`/`low` -> `low`,
+    /// `medium`/`high`/`xhigh` -> `high`, unknown -> `high` (safe default that
+    /// preserves prior behavior of never turning thinking off).
+    fn normalize_glm_reasoning_effort(raw: &str) -> Option<String> {
+        let value = raw.trim().to_ascii_lowercase();
+        if value.is_empty() {
+            return None;
+        }
+        match value.as_str() {
+            "low" | "swarm" | "swarm-deep" => Some(value.to_string()),
+            "high" => Some(value.to_string()),
+            "max" => Some(value.to_string()),
+            "none" | "minimal" => {
+                jcode_base::logging::info(
+                    "Note: GLM-5.3+ always thinks; snapping effort 'none'/'minimal' to 'low'.",
+                );
+                Some("low".to_string())
+            }
+            "medium" | "xhigh" => {
+                jcode_base::logging::info(&format!(
+                    "Note: GLM-5.3+ has no '{}' effort; snapping to 'high'.",
+                    value
+                ));
+                Some("high".to_string())
+            }
+            other => {
+                jcode_base::logging::info(&format!(
+                    "Warning: Ignoring unsupported GLM reasoning effort '{}'; expected low|high|max.",
+                    other
+                ));
+                Some("high".to_string())
             }
         }
     }

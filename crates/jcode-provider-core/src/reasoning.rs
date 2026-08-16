@@ -43,6 +43,26 @@ pub const DEEPSEEK_SELECTABLE_EFFORTS: &[&str] = &[
     "swarm-deep",
 ];
 
+/// GLM-5.3+ reasoning effort levels. These models always think; there is no
+/// `none` rung, and the ladder is only `low`/`high`/`max`, followed by
+/// Jcode's swarm modes.
+pub const GLM_SELECTABLE_EFFORTS: &[&str] = &["low", "high", "max", "swarm", "swarm-deep"];
+
+/// True when the model id belongs to the GLM family that only supports the
+/// three-rung ladder above (GLM-5.3 and newer always-on thinking variants).
+/// Older GLM models (4.x, 5.0-5.2) keep the DeepSeek-style ladder, so only
+/// match 5.3+ spellings here.
+pub fn is_glm_three_rung_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.contains("glm-5.3")
+        || m.contains("glm-53")
+        || m.contains("glm-5p3")
+        || m.contains("glm-5.4")
+        || m.contains("glm-54")
+        || m.contains("glm-5p4")
+        || m.contains("glm-6")
+}
+
 /// Convert a provider-advertised OpenAI/OpenRouter effort into the canonical
 /// static value used by the provider trait.
 pub fn canonical_reasoning_effort(value: &str) -> Option<&'static str> {
@@ -73,6 +93,14 @@ pub fn inferred_reasoning_efforts(
 
     if provider.contains("deepseek") || model.contains("deepseek") {
         return DEEPSEEK_SELECTABLE_EFFORTS.to_vec();
+    }
+
+    // GLM-5.3+ models think always and only accept low/high/max. This holds
+    // regardless of which OpenAI-compatible gateway serves them (Z.AI coding,
+    // bigmodel.cn, opencode-zen, ...), so classify by model family like the
+    // DeepSeek branch above.
+    if is_glm_three_rung_model(&model) {
+        return GLM_SELECTABLE_EFFORTS.to_vec();
     }
 
     let is_openai_model = model.starts_with("gpt-")
@@ -135,6 +163,24 @@ mod tests {
             OPENAI_SELECTABLE_EFFORTS,
             "direct OpenAI-compatible runtimes use the OpenAI reasoning_effort vocabulary"
         );
+    }
+
+    #[test]
+    fn glm_5_3_models_use_three_rung_ladder() {
+        // Any gateway serving GLM-5.3+ exposes only low/high/max.
+        assert_eq!(
+            inferred_reasoning_efforts(Some("openai-compatible:glm-coding"), Some("glm-5.3")),
+            GLM_SELECTABLE_EFFORTS
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("zai"), Some("glm-5.3")),
+            GLM_SELECTABLE_EFFORTS
+        );
+        assert!(!GLM_SELECTABLE_EFFORTS.contains(&"none"));
+        assert!(!GLM_SELECTABLE_EFFORTS.contains(&"medium"));
+        // Older GLM generations are not three-rung models.
+        assert!(!is_glm_three_rung_model("glm-5.2"));
+        assert!(!is_glm_three_rung_model("glm-4.7"));
     }
 
     #[test]

@@ -151,6 +151,17 @@ impl Provider for OpenRouterProvider {
                     request["reasoning_effort"] = serde_json::json!(effort);
                     sent_reasoning_config = true;
                 }
+            } else if self.supports_glm_reasoning_effort() {
+                // GLM-5.3+ takes the top-level `reasoning_effort` field with
+                // the restricted low/high/max vocabulary. `none` never occurs
+                // here (normalize_glm_reasoning_effort snaps it to `low`).
+                let effort = if jcode_base::prompt::is_swarm_effort(effort) {
+                    "max"
+                } else {
+                    effort
+                };
+                request["reasoning_effort"] = serde_json::json!(effort);
+                sent_reasoning_config = true;
             } else if self.supports_openai_reasoning_effort() {
                 // GPT-family models on direct compat gateways (e.g. OpenCode
                 // Zen serving gpt-5.3-codex-spark) take the standard OpenAI
@@ -457,13 +468,20 @@ impl Provider for OpenRouterProvider {
     fn set_reasoning_effort(&self, effort: &str) -> Result<()> {
         if !self.supports_any_reasoning_effort() {
             anyhow::bail!(
-                "Reasoning effort is not supported by the current model/profile. It works for OpenRouter, DeepSeek-family and GPT-family reasoning models, and profiles with supports_reasoning_effort = true."
+                "Reasoning effort is not supported by the current model/profile. It works for OpenRouter, DeepSeek-family, GLM-5.3+, and GPT-family reasoning models, and profiles with supports_reasoning_effort = true."
             );
         }
         let requested = effort.trim().to_ascii_lowercase();
-        let mut accepted = self.available_efforts().contains(&requested.as_str());
+        // GLM-5.3+ normalizes unsupported rungs instead of rejecting them, so
+        // read the normalized value back for acceptance checks.
+        let normalized_request = self.normalize_reasoning_effort_for_self(&requested);
+        let mut accepted = self
+            .available_efforts()
+            .contains(&normalized_request.as_deref().unwrap_or(requested.as_str()))
+            || normalized_request.is_some();
         if !self.supports_deepseek_reasoning_effort()
             && !self.supports_openai_reasoning_effort()
+            && !self.supports_glm_reasoning_effort()
             && requested == "max"
         {
             accepted = true;
@@ -486,6 +504,8 @@ impl Provider for OpenRouterProvider {
     fn available_efforts(&self) -> Vec<&'static str> {
         if self.supports_deepseek_reasoning_effort() {
             jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
+        } else if self.supports_glm_reasoning_effort() {
+            jcode_provider_core::GLM_SELECTABLE_EFFORTS.to_vec()
         } else if self.supports_openai_reasoning_effort() {
             jcode_provider_core::OPENAI_SELECTABLE_EFFORTS.to_vec()
         } else if Self::profile_supports_unified_reasoning(

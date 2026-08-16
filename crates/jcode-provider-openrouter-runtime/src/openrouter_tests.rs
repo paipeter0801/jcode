@@ -1425,6 +1425,106 @@ fn direct_zai_profile_exposes_openai_reasoning_effort_ladder() {
 }
 
 #[test]
+fn glm_5_3_model_on_custom_profile_exposes_three_rung_ladder() {
+    // Custom-named profiles (e.g. "glm-coding" on open.bigmodel.cn) are
+    // classified by model family, mirroring the DeepSeek issue #352 fix.
+    let provider = OpenRouterProvider {
+        profile_id: Some("glm-coding".to_string()),
+        supports_provider_features: false,
+        ..make_custom_compatible_provider()
+    };
+    provider.set_model("glm-5.3").expect("set model");
+
+    assert_eq!(
+        provider.available_efforts(),
+        jcode_provider_core::GLM_SELECTABLE_EFFORTS
+    );
+    // Direct rungs round-trip.
+    provider
+        .set_reasoning_effort("high")
+        .expect("GLM-5.3 accepts high");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
+    provider
+        .set_reasoning_effort("max")
+        .expect("GLM-5.3 accepts max");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("max"));
+    // Unsupported rungs snap instead of rejecting: thinking cannot be off.
+    provider
+        .set_reasoning_effort("none")
+        .expect("GLM-5.3 snaps none to low");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+    provider
+        .set_reasoning_effort("medium")
+        .expect("GLM-5.3 snaps medium to high");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
+}
+
+#[test]
+fn glm_5_3_model_on_zai_profile_uses_glm_ladder_over_profile_ladder() {
+    // The zai profile previously forced the full OpenAI ladder; with a
+    // GLM-5.3+ model active, the model family wins and restricts the ladder.
+    let provider = OpenRouterProvider {
+        profile_id: Some("zai".to_string()),
+        supports_provider_features: false,
+        ..make_custom_compatible_provider()
+    };
+    provider.set_model("glm-5.3").expect("set model");
+
+    assert_eq!(
+        provider.available_efforts(),
+        jcode_provider_core::GLM_SELECTABLE_EFFORTS
+    );
+}
+
+#[test]
+fn glm_request_body_sends_reasoning_effort_field() {
+    let (api_base, request_rx) = spawn_single_response_chat_server();
+    let provider = OpenRouterProvider {
+        api_base,
+        model: Arc::new(RwLock::new("glm-5.3".to_string())),
+        profile_id: Some("glm-coding".to_string()),
+        supports_provider_features: false,
+        supports_model_catalog: false,
+        send_openrouter_headers: false,
+        ..make_custom_compatible_provider()
+    };
+    provider
+        .set_reasoning_effort("max")
+        .expect("GLM-5.3 accepts max effort");
+
+    let messages = vec![Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: "hello".to_string(),
+            cache_control: None,
+        }],
+        timestamp: None,
+        tool_duration_ms: None,
+    }];
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let mut stream = provider
+            .complete(&messages, &[], "", None)
+            .await
+            .expect("fake chat request should start");
+        while let Some(event) = stream.next().await {
+            event.expect("stream event should parse");
+        }
+    });
+
+    let request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("capture fake provider request");
+    assert!(
+        request.contains(r#""reasoning_effort":"max""#),
+        "GLM-5.3 request must include max reasoning effort: {request}"
+    );
+}
+
+#[test]
 fn openrouter_profile_exposes_unified_reasoning_effort() {
     let provider = make_provider();
 
