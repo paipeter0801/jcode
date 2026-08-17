@@ -596,3 +596,132 @@ fn project_system_prompt_file_replaces_default_base_prompt() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn test_refinements_files_are_loaded_from_project_and_global_jcode_dirs() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", temp.path());
+    std::fs::create_dir_all(temp.path()).unwrap();
+    std::fs::write(
+        temp.path().join("refinements.md"),
+        "global refinement lesson",
+    )
+    .unwrap();
+
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".jcode")).unwrap();
+    std::fs::write(
+        project_dir.path().join(".jcode/refinements.md"),
+        "project refinement lesson",
+    )
+    .unwrap();
+
+    let direct = load_refinements_files_from_dir(Some(project_dir.path()));
+
+    assert!(direct.0.is_some(), "expected refinements content");
+    let direct_content = direct.0.unwrap();
+    assert!(
+        direct_content.contains("Operating Refinements (.jcode/refinements.md)"),
+        "expected project refinements section heading"
+    );
+    assert!(
+        direct_content.contains("project refinement lesson"),
+        "expected project refinements content"
+    );
+    assert!(
+        direct_content.contains("Operating Refinements (~/.jcode/refinements.md)"),
+        "expected global refinements section heading"
+    );
+    assert!(
+        direct_content.contains("global refinement lesson"),
+        "expected global refinements content"
+    );
+
+    // Full prompt path: deterministic injection into every session.
+    let (prompt, info) = build_system_prompt_full(None, &[], false, None, Some(project_dir.path()));
+    assert!(prompt.contains("project refinement lesson"));
+    assert!(prompt.contains("global refinement lesson"));
+    assert!(info.refinements_chars > 0);
+
+    // Split prompt path (KV-cache static part) must inject too.
+    let (split, split_info) =
+        build_system_prompt_split(None, &[], false, None, Some(project_dir.path()));
+    assert!(split.static_part.contains("project refinement lesson"));
+    assert!(split.static_part.contains("global refinement lesson"));
+    assert!(split_info.refinements_chars > 0);
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
+
+#[test]
+fn refinements_over_limit_are_refused_not_truncated() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", temp.path());
+    std::fs::create_dir_all(temp.path()).unwrap();
+
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".jcode")).unwrap();
+    std::fs::write(
+        project_dir.path().join(".jcode/refinements.md"),
+        "x".repeat(REFINEMENTS_MAX_BYTES + 1),
+    )
+    .unwrap();
+
+    let direct = load_refinements_files_from_dir(Some(project_dir.path()));
+    assert!(
+        direct.0.is_none(),
+        "over-limit refinements must be refused, not truncated"
+    );
+    assert!(
+        direct.1 > REFINEMENTS_MAX_BYTES,
+        "raw size should still be reported for diagnostics"
+    );
+
+    // The session itself must stay intact: prompt builds without the section.
+    let (prompt, info) = build_system_prompt_full(None, &[], false, None, Some(project_dir.path()));
+    assert!(!prompt.contains("Operating Refinements"));
+    assert_eq!(info.refinements_chars, 0);
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}
+
+#[test]
+fn refinements_exactly_at_limit_still_inject() {
+    let _guard = crate::storage::lock_test_env();
+    let prev_home = std::env::var_os("JCODE_HOME");
+    let temp = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", temp.path());
+    std::fs::create_dir_all(temp.path()).unwrap();
+
+    let project_dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(project_dir.path().join(".jcode")).unwrap();
+    std::fs::write(
+        project_dir.path().join(".jcode/refinements.md"),
+        "y".repeat(REFINEMENTS_MAX_BYTES),
+    )
+    .unwrap();
+
+    let direct = load_refinements_files_from_dir(Some(project_dir.path()));
+    assert!(
+        direct.0.is_some(),
+        "at-limit refinements must still inject (boundary is inclusive)"
+    );
+
+    if let Some(prev_home) = prev_home {
+        crate::env::set_var("JCODE_HOME", prev_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+}

@@ -135,6 +135,10 @@ const REGISTERED_COMMANDS: &[RegisteredCommand] = &[
     RegisteredCommand::public("/memory", "Toggle memory feature"),
     RegisteredCommand::public("/test", "Verify a claim/current changes with layered tests"),
     RegisteredCommand::public(
+        "/refine",
+        "Distill session lessons into persistent operating refinements",
+    ),
+    RegisteredCommand::public(
         "/initiatives",
         "Open initiatives overview / resume tracked initiatives",
     ),
@@ -1646,6 +1650,7 @@ impl App {
                 | "/poke"
                 | "/memory"
                 | "/test"
+                | "/refine"
                 | "/initiatives"
                 | "/initiatives show"
                 | "/goals"

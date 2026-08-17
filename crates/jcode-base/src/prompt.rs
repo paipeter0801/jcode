@@ -292,6 +292,8 @@ pub struct ContextInfo {
     pub prompt_overlay_chars: usize,
     /// Preferred tools section size (chars)
     pub preferred_tools_chars: usize,
+    /// Operating refinements section size (chars)
+    pub refinements_chars: usize,
     // === Dynamic (Conversation) ===
     /// Tool definitions sent to API (chars)
     pub tool_defs_chars: usize,
@@ -334,6 +336,7 @@ impl ContextInfo {
             + self.memory_chars
             + self.prompt_overlay_chars
             + self.preferred_tools_chars
+            + self.refinements_chars
             + self.tool_defs_chars
     }
 
@@ -371,6 +374,9 @@ impl ContextInfo {
         }
         if self.preferred_tools_chars > 0 {
             parts.push(("tools", self.preferred_tools_chars, "🧰"));
+        }
+        if self.refinements_chars > 0 {
+            parts.push(("refine", self.refinements_chars, "✨"));
         }
         parts
     }
@@ -482,6 +488,13 @@ pub fn build_system_prompt_full_with_capabilities(
         parts.push(content);
     }
 
+    // Add agent-authored operating refinements from ~/.jcode/ and ./.jcode/
+    let (refinements_content, refinements_chars) = load_refinements_files_from_dir(working_dir);
+    if let Some(content) = refinements_content {
+        info.refinements_chars = refinements_chars;
+        parts.push(content);
+    }
+
     if let Some(memory) = memory_prompt {
         info.memory_chars = memory.len();
         parts.push(memory.to_string());
@@ -570,6 +583,13 @@ pub fn build_system_prompt_split_with_capabilities(
         load_preferred_tools_files_from_dir(working_dir);
     if let Some(content) = preferred_tools_content {
         info.preferred_tools_chars = preferred_tools_chars;
+        static_parts.push(content);
+    }
+
+    // Add agent-authored operating refinements (static per project/user)
+    let (refinements_content, refinements_chars) = load_refinements_files_from_dir(working_dir);
+    if let Some(content) = refinements_content {
+        info.refinements_chars = refinements_chars;
         static_parts.push(content);
     }
 
@@ -1011,6 +1031,72 @@ fn load_preferred_tools_files_from_dir(working_dir: Option<&Path>) -> (Option<St
     } else {
         (Some(contents.join("\n\n")), total_chars)
     }
+}
+
+/// Maximum combined size (bytes) of refinements files injected into the
+/// system prompt. Refinements are agent-authored, so an unbounded file
+/// would silently bloat every session's prompt; an over-limit file is
+/// refused (with a log) instead of truncated, so the drift is visible
+/// and the fix is `/refine` pruning, not silent content loss.
+pub const REFINEMENTS_MAX_BYTES: usize = 8 * 1024;
+
+/// Load agent-authored operating refinements from ./.jcode/refinements.md
+/// and ~/.jcode/refinements.md.
+///
+/// Unlike the prompt overlay (hand-maintained by the user), refinements are
+/// written by the agent itself via `/refine`: small, evidence-backed
+/// operating lessons distilled from the session trajectory. They are injected
+/// deterministically (not score-gated like memory) so an operational lesson
+/// is guaranteed present in every future session for that project.
+fn load_refinements_files_from_dir(working_dir: Option<&Path>) -> (Option<String>, usize) {
+    let mut contents = vec![];
+    let mut total_chars = 0usize;
+
+    let load_file = |path: &Path, label: &str| -> Option<(String, usize)> {
+        if !path.exists() {
+            return None;
+        }
+        std::fs::read_to_string(path).ok().map(|content| {
+            let raw_size = content.len();
+            let formatted = format!("# {}\n\n{}", label, content.trim());
+            (formatted, raw_size)
+        })
+    };
+
+    let project_dir = working_dir.unwrap_or(Path::new("."));
+    if let Some((content, size)) = load_file(
+        &project_dir.join(".jcode").join("refinements.md"),
+        "Operating Refinements (.jcode/refinements.md)",
+    ) {
+        total_chars += size;
+        contents.push(content);
+    }
+
+    if let Ok(global_refinements) =
+        crate::storage::jcode_dir().map(|dir| dir.join("refinements.md"))
+        && let Some((content, size)) = load_file(
+            &global_refinements,
+            "Operating Refinements (~/.jcode/refinements.md)",
+        )
+    {
+        total_chars += size;
+        contents.push(content);
+    }
+
+    if contents.is_empty() {
+        return (None, 0);
+    }
+
+    if total_chars > REFINEMENTS_MAX_BYTES {
+        crate::logging::info(&format!(
+            "Refinements files total {total_chars} bytes exceed the {} byte injection limit; \
+             refusing to inject. Run /refine to prune them.",
+            REFINEMENTS_MAX_BYTES
+        ));
+        return (None, total_chars);
+    }
+
+    (Some(contents.join("\n\n")), total_chars)
 }
 
 #[cfg(test)]

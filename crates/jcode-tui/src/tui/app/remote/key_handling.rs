@@ -1736,6 +1736,10 @@ async fn handle_remote_key_internal(
                     return Ok(());
                 }
 
+                if app_mod::commands::handle_refine_command(app, trimmed) {
+                    return Ok(());
+                }
+
                 if app_mod::commands::handle_disabled_mission_command(app, trimmed) {
                     return Ok(());
                 }

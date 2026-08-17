@@ -1912,6 +1912,10 @@ pub(super) fn handle_session_command(app: &mut App, trimmed: &str) -> bool {
         return true;
     }
 
+    if handle_refine_command(app, trimmed) {
+        return true;
+    }
+
     if handle_disabled_mission_command(app, trimmed) {
         return true;
     }
@@ -2629,6 +2633,59 @@ Final proof packet required:\n\
 - Adjacent regressions considered.\n\
 - Remaining gaps or untested environments.\n\
 - Confidence level and why the user should or should not expect to hit another obvious error."
+    )
+}
+
+/// Distill this session's trajectory into small, evidence-backed refinements
+/// of the agent's own operating instructions, then persist them where every
+/// future session in this workspace deterministically loads them.
+pub(super) fn handle_refine_command(app: &mut App, trimmed: &str) -> bool {
+    let Some(rest) = slash_command_rest(trimmed, "/refine") else {
+        return false;
+    };
+    let focus = rest.trim();
+    if matches!(focus, "help" | "--help" | "-h") {
+        app.push_display_message(DisplayMessage::system(refine_usage()));
+        return true;
+    }
+
+    let prompt = build_refine_prompt(focus);
+    app.queued_messages.push(prompt);
+    if app.is_processing {
+        app.push_display_message(DisplayMessage::system(
+            "Queued /refine; refinement will run after the current turn.".to_string(),
+        ));
+        app.set_status_notice("Queued /refine");
+    } else {
+        app.pending_queued_dispatch = true;
+        app.push_display_message(DisplayMessage::system(
+            "Running /refine trajectory review.".to_string(),
+        ));
+        app.set_status_notice("Running /refine");
+    }
+    true
+}
+
+fn refine_usage() -> String {
+    "Usage: /refine [focus]\n\nReviews this session's trajectory and persists small, evidence-backed operating lessons to .jcode/refinements.md (project) or ~/.jcode/refinements.md (global). Lessons are injected into every future session's system prompt. Refusals, repeated failures, and workflow friction are the best candidates.".to_string()
+}
+
+fn build_refine_prompt(focus: &str) -> String {
+    let target = if focus.trim().is_empty() {
+        "the full trajectory of this session"
+    } else {
+        focus.trim()
+    };
+    format!(
+        "Run Jcode's /refine trajectory review for: {target}\n\n\
+Goal: improve how future sessions operate in this workspace by persisting only what this session actually proved. Never rewrite the base system prompt; refinements are supplemental, small, and reversible.\n\n\
+Process:\n\
+1. Review the trajectory: user requests, what you tried, what failed, what worked, tool/command discoveries, corrections the user had to repeat.\n\
+2. Select at most 3 candidate refinements. A refinement qualifies only when it is (a) evidence-backed — something in this session actually happened that supports it, (b) general — it will help future sessions, not just this task, and (c) small — one to three lines of instruction.\n\
+3. Read the existing refinements file first: .jcode/refinements.md for project-wide lessons, or ~/.jcode/refinements.md only when the lesson is workspace-independent. Merge, deduplicate, and prune: outdated or contradicted lessons must be updated or removed, not accumulated. Keep the combined file under 8 KB or it will stop being injected.\n\
+4. Before any modification or deletion of an existing refinement, snapshot the current file to .jcode/refinements.history/ (or ~/.jcode/refinements.history/) with a filename like <UTC-timestamp>-<slug>.md so changes can be rolled back by restoring a snapshot.\n\
+5. Each refinement entry in the file carries: a one-line imperative, the evidence (a one-line reference to what happened), and a date tag like 2026-08-17.\n\
+6. Finish with a summary: what you added, changed, pruned, the snapshot filenames written, and the file's new size in bytes relative to the 8 KB limit."
     )
 }
 

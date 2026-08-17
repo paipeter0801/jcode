@@ -360,3 +360,40 @@ mod colors {
         );
     }
 }
+
+#[test]
+fn refine_command_prompts_require_focus_contract() {
+    // Prompt builder is a pure function; assert the contract pieces the
+    // downstream agent depends on: focus passthrough, evidence gate,
+    // size limit, snapshot-before-modify, and summary requirement.
+    let prompt = super::build_refine_prompt("the deploy retry loop");
+    assert!(
+        prompt.contains("the deploy retry loop"),
+        "focus must pass through"
+    );
+    assert!(
+        prompt.contains("evidence-backed"),
+        "refinements must be evidence-gated"
+    );
+    assert!(prompt.contains("8 KB"), "size limit must be stated");
+    assert!(
+        prompt.contains("refinements.history"),
+        "snapshot-before-modify contract must be present"
+    );
+    assert!(
+        prompt.contains("summary:"),
+        "the final summary step must be required"
+    );
+
+    // Empty focus falls back to the full-trajectory default.
+    let default = super::build_refine_prompt("");
+    assert!(default.contains("the full trajectory of this session"));
+    assert!(!default.contains("the deploy retry loop"));
+}
+
+#[test]
+fn refine_usage_documents_injection_and_history() {
+    let usage = super::refine_usage();
+    assert!(usage.contains(".jcode/refinements.md"));
+    assert!(usage.contains("system prompt"));
+}
