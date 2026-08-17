@@ -831,7 +831,77 @@ pub fn normalize_memory_search_text(content: &str, tags: &[String]) -> String {
 }
 
 pub fn memory_matches_search(memory: &MemoryEntry, normalized_query: &str) -> bool {
-    memory.searchable_text().contains(normalized_query)
+    // Multi-word queries match when every term appears somewhere in the
+    // entry (AND semantics), instead of requiring the whole query string
+    // to appear as an exact contiguous phrase. Single-term queries keep
+    // substring behavior, so partial words (e.g. "負" in "負評") still hit.
+    // `normalized_query` is expected to come from `normalize_search_text`,
+    // so terms split on whitespace are already lowercase and delimiter-free.
+    let searchable = memory.searchable_text();
+    let mut terms = normalized_query.split_whitespace();
+    match terms.next() {
+        None => false,
+        // Fast path: single term keeps plain substring matching.
+        Some(only) if terms.next().is_none() => searchable.contains(only),
+        Some(_) => normalized_query
+            .split_whitespace()
+            .all(|term| searchable.contains(term)),
+    }
+}
+
+#[cfg(test)]
+mod memory_search_tests {
+    use super::*;
+
+    fn entry(content: &str) -> MemoryEntry {
+        MemoryEntry::new(MemoryCategory::Fact, content)
+    }
+
+    #[test]
+    fn single_term_keeps_substring_match() {
+        let e = entry("負評分析必須包含事件分類");
+        assert!(memory_matches_search(&e, &normalize_search_text("負評")));
+        assert!(memory_matches_search(&e, &normalize_search_text("分類")));
+        assert!(!memory_matches_search(&e, &normalize_search_text("鐵則")));
+    }
+
+    #[test]
+    fn multi_word_query_matches_when_all_terms_present() {
+        // Regression: this used to require the whole query as a contiguous
+        // phrase, so "負評 鐵則" returned zero results even though both
+        // terms exist in the entry.
+        let e = entry("負評擬稿鐵則：禁止引用 Assumptions");
+        assert!(memory_matches_search(&e, &normalize_search_text("負評 鐵則")));
+        assert!(memory_matches_search(
+            &e,
+            &normalize_search_text("鐵則 assumptions")
+        ));
+    }
+
+    #[test]
+    fn multi_word_query_rejects_when_any_term_missing() {
+        let e = entry("負評擬稿鐵則：禁止引用 Assumptions");
+        assert!(!memory_matches_search(
+            &e,
+            &normalize_search_text("負評 泰安觀止")
+        ));
+    }
+
+    #[test]
+    fn exact_phrase_still_matches_and_tags_are_searchable() {
+        let mut e = entry("review batch pipeline uses JSONL");
+        e = e.with_tags(vec!["review".to_string(), "pipeline".to_string()]);
+        // Exact contiguous phrase (old behavior) must still work.
+        assert!(memory_matches_search(
+            &e,
+            &normalize_search_text("review batch")
+        ));
+        // Terms may be split across content and tags.
+        assert!(memory_matches_search(
+            &e,
+            &normalize_search_text("jsonl pipeline")
+        ));
+    }
 }
 
 pub mod ranking {
