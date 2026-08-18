@@ -8,6 +8,23 @@
   and its base (e.g. `main`) otherwise. Never integrate branches owned by non-maintainers
   or other agents yourself; tell the user and let them decide how to proceed.
 
+## Capability Layering (skill-first)
+
+Before implementing a new agent capability in Rust (new tool, slash command, or
+prompt-pipeline change), first check whether a skill (`~/.agents/skills/`,
+`.claude/skills/`, or project `.jcode/skills/`) plus existing mechanisms
+(prompt-overlay.md, refinements.md, memory) already covers it. Skills are
+trivial-tier changes: no compile, no daemon restart, instantly editable.
+
+Promote into core only when the skill version demonstrably cannot do the job,
+e.g. it needs unconditional prompt injection with enforced size caps, TUI
+integration (command registry, /context accounting), or non-prompt side
+effects. State the failed-skill rationale in the commit/PR.
+
+Provenance: the /refine feature (e1d51c86c) was built core-first over several
+hours where a SKILL.md + prompt-overlay covered ~80% of the value; this rule
+exists to prevent a repeat. See also .jcode/refinements.md.
+
 ## Install Notes
 - `~/.local/bin/jcode` is the launcher symlink used from `PATH`.
 - `~/.jcode/builds/current/jcode` is the active local/source-build channel; self-dev builds and `scripts/install_release.sh` point the launcher here.
