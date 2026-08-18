@@ -1105,3 +1105,28 @@ fn test_recover_within_budget_summary_line_variants() {
     assert!(line.contains("shortened 5 large tool result(s)"));
     assert!(!line.contains("dropped"));
 }
+
+#[test]
+fn test_budget_clamped_to_configured_cap() {
+    // A 1M-context model must not get a 1M compaction budget: the cap keeps
+    // auto-compact triggering at ~80% of 200k instead of ~800k.
+    let mut manager = CompactionManager::new();
+    assert!(manager.token_budget() <= 1_000_000);
+    manager.set_budget(1_000_000);
+    assert_eq!(manager.token_budget(), 200_000);
+}
+
+#[test]
+fn test_budget_cap_zero_disables_clamping() {
+    let mut manager = CompactionManager::new();
+    manager.compaction_config.max_context_budget_tokens = 0;
+    manager.set_budget(1_000_000);
+    assert_eq!(manager.token_budget(), 1_000_000);
+}
+
+#[test]
+fn test_budget_below_cap_untouched() {
+    let mut manager = CompactionManager::new();
+    manager.set_budget(128_000);
+    assert_eq!(manager.token_budget(), 128_000);
+}

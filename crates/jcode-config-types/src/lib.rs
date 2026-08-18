@@ -380,6 +380,15 @@ pub struct CompactionConfig {
 
     /// [semantic] Number of recent turns to look at for building the "current goal" embedding
     pub goal_window_turns: usize,
+
+    /// Hard cap on the compaction token budget, regardless of how large the
+    /// model's advertised context window is. Compaction triggers at 80% of the
+    /// budget, so a 1M-context model would otherwise let sessions grow to
+    /// ~800k tokens before auto-compacting — by which point every request
+    /// prefills hundreds of thousands of tokens (slow turns, rapid quota
+    /// burn). The budget is clamped to `min(context_window, cap)`; models with
+    /// smaller windows are unaffected. `0` disables the cap.
+    pub max_context_budget_tokens: usize,
 }
 
 impl Default for CompactionConfig {
@@ -395,6 +404,7 @@ impl Default for CompactionConfig {
             topic_shift_threshold: 0.45,
             relevance_keep_threshold: 0.65,
             goal_window_turns: 5,
+            max_context_budget_tokens: 200_000,
         }
     }
 }

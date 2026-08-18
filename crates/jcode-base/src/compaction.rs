@@ -236,13 +236,35 @@ impl CompactionManager {
     }
 
     pub fn with_budget(mut self, budget: usize) -> Self {
-        self.token_budget = budget;
+        self.token_budget = Self::clamp_budget(budget, &self.compaction_config);
         self
     }
 
     /// Update the token budget (e.g., when model changes)
     pub fn set_budget(&mut self, budget: usize) {
-        self.token_budget = budget;
+        self.token_budget = Self::clamp_budget(budget, &self.compaction_config);
+    }
+
+    /// Clamp a requested budget to the configured absolute cap. Compaction
+    /// fires at 80% of the budget, so an uncapped 1M-context model would let
+    /// sessions drift to ~800k tokens before auto-compacting; the cap keeps
+    /// per-request prefill (and quota burn) bounded no matter how large the
+    /// advertised window is. A cap of `0` disables clamping.
+    fn clamp_budget(budget: usize, cfg: &crate::config::CompactionConfig) -> usize {
+        let cap = cfg.max_context_budget_tokens;
+        if cap == 0 {
+            return budget;
+        }
+        let clamped = budget.min(cap);
+        if clamped != budget {
+            crate::logging::info(&format!(
+                "[compaction] budget {} clamped to configured cap {} (max-context-budget-tokens); auto-compact will trigger at ~{} tokens",
+                budget,
+                clamped,
+                (COMPACTION_THRESHOLD as f64 * clamped as f64) as usize
+            ));
+        }
+        clamped
     }
 
     /// Get current token budget
