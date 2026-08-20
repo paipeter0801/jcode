@@ -389,6 +389,17 @@ pub fn init() {
 /// `std::process::exit`) so buffered INFO/WARN lines are not lost. ERROR and
 /// CRASH lines are already flushed synchronously by [`Logger::write`] before
 /// the logging call returns.
+///
+/// Two residual gaps, accepted deliberately:
+///
+/// - A panic (or `abort`) that unwinds without an ERROR/CRASH line still
+///   discards whatever INFO/WARN lines are sitting in the buffer; only a
+///   panic hook that calls this would close that, and panics already print
+///   to stderr.
+/// - This joins the writer thread, so callers inside async tasks (e.g. the
+///   daemon's SIGTERM handler) block a worker thread for the duration of the
+///   drain. At process exit that is fine — the runtime is about to die — but
+///   do not call this on a hot path.
 pub fn shutdown() {
     let mut guard = match LOGGER.lock() {
         Ok(guard) => guard,
