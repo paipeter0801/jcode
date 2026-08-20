@@ -1816,7 +1816,7 @@ pub(super) fn build_notification_spans(app: &dyn TuiState) -> Vec<Span<'static>>
     }
 
     if !app.is_processing() {
-        let info = app.info_widget_data();
+        let info = app.frame_info_widget_data();
         if let Some(schedule_notice) =
             crate::tui::scheduled_notification_text(info.ambient_info.as_ref())
         {
@@ -1916,7 +1916,7 @@ pub(super) fn draw_overscroll_status(frame: &mut Frame, app: &dyn TuiState, area
     if area.height == 0 || area.width == 0 {
         return;
     }
-    let data = app.info_widget_data();
+    let data = app.frame_info_widget_data();
 
     let sep = || Span::styled(" · ", Style::default().fg(rgb(100, 100, 110)));
 
@@ -2373,7 +2373,7 @@ pub(super) fn draw_right_fact_stack(
 /// directory, then context usage. Placement walks this list in reverse so the
 /// context row is anchored nearest the input whenever space permits.
 fn right_fact_lines(app: &dyn TuiState) -> Vec<RightFactLine> {
-    let data = app.info_widget_data();
+    let data = app.frame_info_widget_data();
     let sep = || Span::styled(" · ", right_fact_neutral_style());
     let mut lines = Vec::with_capacity(4);
 

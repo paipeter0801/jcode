@@ -696,6 +696,23 @@ struct CommandSuggestionsSignature {
     inline_preview_kind: Option<crate::tui::PickerKind>,
 }
 
+/// Per-frame memo of `TuiState::info_widget_data` for one exact frame epoch.
+///
+/// The widget payload (todos, context snapshot, usage, swarm, compaction,
+/// background tasks) is rebuilt from scratch on every call, and several draw
+/// passes read it while composing a single frame (widget overlays, right
+/// fact stack, overscroll row, status notification spans). The memo collapses
+/// those reads into one computation per frame; see `frame_info_widget_data`.
+#[derive(Clone, Debug)]
+struct InfoWidgetDataFrameCache {
+    /// Frame epoch the entry was built in. The widget data depends on mutable
+    /// session state that is impractical to enumerate in a signature, so the
+    /// memo is deliberately scoped to a single frame via the epoch bumped at
+    /// the top of `ui::draw`.
+    epoch: u64,
+    data: crate::tui::info_widget::InfoWidgetData,
+}
+
 /// Session-wide token and cache accounting accumulated across all turns.
 ///
 /// Grouped out of [`App`] to keep the cohesive token/cache totals together. The
@@ -849,8 +866,16 @@ pub struct App {
     /// [`CommandSuggestionsCache`].
     command_suggestions_cache: RefCell<Option<CommandSuggestionsCache>>,
     /// Monotonic frame counter bounding the lifetime of
-    /// `command_suggestions_cache` to a single frame.
+    /// `command_suggestions_cache` and `info_widget_data_frame_cache` to a
+    /// single frame.
     command_suggestions_epoch: std::cell::Cell<u64>,
+    /// Per-frame memo for `TuiState::frame_info_widget_data`; see
+    /// [`InfoWidgetDataFrameCache`].
+    info_widget_data_frame_cache: RefCell<Option<InfoWidgetDataFrameCache>>,
+    /// Memo for `TuiState::context_snapshot`; see [`CachedContextSnapshot`].
+    /// Holds the last computed snapshot plus the per-message serialized
+    /// tool-input lengths reused across rescans.
+    context_snapshot_cache: RefCell<Option<(std::time::Instant, CachedContextSnapshot)>>,
     cursor_pos: usize,
     scroll_offset: usize,
     /// Pauses auto-scroll when user scrolls up during streaming

@@ -149,6 +149,11 @@ pub(super) struct CachedContextSnapshot {
     pub compaction_count: usize,
     pub compaction_summary_chars: usize,
     pub is_compacting: bool,
+    /// Serialized tool-input lengths (`input.to_string().len()`), indexed by
+    /// message position and then tool-call position within that message. Kept
+    /// across rescans so only messages the scan has not seen before pay the
+    /// JSON serialization; see `cached_tool_input_len`.
+    pub tool_input_lens: Vec<Vec<usize>>,
     pub snapshot: crate::tui::ContextSnapshot,
 }
 

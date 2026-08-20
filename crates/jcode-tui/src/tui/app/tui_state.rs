@@ -1,7 +1,6 @@
 use super::*;
 use crate::tui::TuiState as _;
 use std::cell::RefCell;
-use std::sync::Mutex;
 use std::time::Duration;
 
 const REMOTE_STARTUP_HEADER_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -522,6 +521,43 @@ impl App {
     }
 }
 
+/// Length of a tool input's JSON serialization, memoized per (message,
+/// tool-call) position across `context_snapshot` rescans.
+///
+/// Serializing every tool input is the dominant cost of a transcript rescan
+/// (cost grows linearly with session length, observed as recurring 100-400ms
+/// frames). Committed messages are immutable in practice — every mutation
+/// path appends, rewrites the whole list (changing the count), or bumps the
+/// display/context version that keys the snapshot cache — so a position that
+/// was serialized once can be reused on later scans. The last message is
+/// always re-serialized: it is the one that may still be streaming. Tradeoff:
+/// a hypothetical in-place rewrite of a committed message with unchanged
+/// count/version keys would reuse a stale length; that only skews the
+/// cosmetic char accounting until the next key change.
+fn cached_tool_input_len(
+    lens: &mut Vec<Vec<usize>>,
+    message_idx: usize,
+    tool_idx: usize,
+    is_last_message: bool,
+    serialize: impl FnOnce() -> usize,
+) -> usize {
+    if lens.len() <= message_idx {
+        lens.resize(message_idx + 1, Vec::new());
+    }
+    let entry = &mut lens[message_idx];
+    if !is_last_message && tool_idx < entry.len() {
+        return entry[tool_idx];
+    }
+    let len = serialize();
+    if tool_idx < entry.len() {
+        entry[tool_idx] = len;
+    } else {
+        entry.resize(tool_idx + 1, 0);
+        entry[tool_idx] = len;
+    }
+    len
+}
+
 impl crate::tui::TuiState for App {
     fn display_messages(&self) -> &[DisplayMessage] {
         &self.display_messages
@@ -1007,8 +1043,15 @@ impl crate::tui::TuiState for App {
         use crate::message::{ContentBlock, Role};
         use std::time::Instant;
 
-        static CACHE: Mutex<Option<(Instant, CachedContextSnapshot)>> = Mutex::new(None);
-        const TTL: Duration = Duration::from_millis(250);
+        // Recompute only when the transcript inputs the key covers actually
+        // change (message count, display version, context revision, compaction
+        // state). The TTL is a coarse fallback, not the primary trigger: the
+        // static fields of `context_info` are rebuilt per turn without bumping
+        // `context_revision`, and the fallback bounds how long a snapshot
+        // built before such a rebuild may be served. An earlier 250ms TTL
+        // forced a full transcript rescan four times per second even when
+        // nothing had changed, which showed up as recurring slow frames.
+        const FALLBACK_TTL: Duration = Duration::from_secs(10);
 
         let session_key = if self.is_remote {
             self.remote_session_id
@@ -1047,9 +1090,11 @@ impl crate::tui::TuiState for App {
             };
         }
 
-        if let Ok(cache) = CACHE.lock()
-            && let Some((ts, cached)) = &*cache
-            && ts.elapsed() < TTL
+        // Serialized tool-input lengths from the previous scan, so the rescan
+        // below only pays JSON serialization for messages it has not seen.
+        let mut tool_input_lens: Vec<Vec<usize>> = Vec::new();
+        if let Some((ts, cached)) = self.context_snapshot_cache.borrow().as_ref()
+            && ts.elapsed() < FALLBACK_TTL
             && cached.session_key == session_key
             && cached.is_remote == self.is_remote
             && cached.display_messages_version == self.display_messages_version
@@ -1060,7 +1105,17 @@ impl crate::tui::TuiState for App {
             && cached.is_compacting == is_compacting
         {
             return cached.snapshot.clone();
+        } else if let Some((_, cached)) = self.context_snapshot_cache.borrow().as_ref()
+            // Only lengths computed for this same session and mode can be
+            // reused: indices from another transcript mean nothing here.
+            && cached.session_key == session_key
+            && cached.is_remote == self.is_remote
+        {
+            tool_input_lens = cached.tool_input_lens.clone();
         }
+        // A shorter transcript (rewind, reload) invalidates any trailing
+        // per-message lengths left over from the previous scan.
+        tool_input_lens.truncate(message_count);
 
         let mut info = self.context_info.clone();
         info.session_context_chars = 0;
@@ -1076,7 +1131,7 @@ impl crate::tui::TuiState for App {
         let mut tool_result_count = 0usize;
 
         if self.is_remote {
-            for msg in &self.display_messages {
+            for (message_idx, msg) in self.display_messages.iter().enumerate() {
                 match msg.role.as_str() {
                     "user" => {
                         user_count += 1;
@@ -1091,7 +1146,14 @@ impl crate::tui::TuiState for App {
                         tool_result_chars += msg.content.len();
                         if let Some(tool) = &msg.tool_data {
                             tool_call_count += 1;
-                            tool_call_chars += tool.name.len() + tool.input.to_string().len();
+                            let input_len = cached_tool_input_len(
+                                &mut tool_input_lens,
+                                message_idx,
+                                0,
+                                message_idx + 1 == message_count,
+                                || tool.input.to_string().len(),
+                            );
+                            tool_call_chars += tool.name.len() + input_len;
                         }
                     }
                     _ => {}
@@ -1117,12 +1179,13 @@ impl crate::tui::TuiState for App {
                 0
             };
 
-            for msg in self.session.messages.iter().skip(skip) {
+            for (message_idx, msg) in self.session.messages.iter().enumerate().skip(skip) {
                 match msg.role {
                     Role::User => user_count += 1,
                     Role::Assistant => asst_count += 1,
                 }
 
+                let mut tool_idx = 0usize;
                 for block in &msg.content {
                     match block {
                         ContentBlock::Text { text, .. } => {
@@ -1140,7 +1203,15 @@ impl crate::tui::TuiState for App {
                         }
                         ContentBlock::ToolUse { name, input, .. } => {
                             tool_call_count += 1;
-                            tool_call_chars += name.len() + input.to_string().len();
+                            let input_len = cached_tool_input_len(
+                                &mut tool_input_lens,
+                                message_idx,
+                                tool_idx,
+                                message_idx + 1 == message_count,
+                                || input.to_string().len(),
+                            );
+                            tool_idx += 1;
+                            tool_call_chars += name.len() + input_len;
                         }
                         ContentBlock::ToolResult { content, .. } => {
                             tool_result_count += 1;
@@ -1218,26 +1289,25 @@ impl crate::tui::TuiState for App {
             + info.tool_calls_chars
             + info.tool_results_chars;
 
-        if let Ok(mut cache) = CACHE.lock() {
-            *cache = Some((
-                Instant::now(),
-                CachedContextSnapshot {
-                    session_key,
-                    is_remote: self.is_remote,
-                    display_messages_version: self.display_messages_version,
-                    context_revision: self.context_revision,
-                    message_count,
-                    compaction_count,
-                    compaction_summary_chars,
-                    is_compacting,
-                    snapshot: crate::tui::ContextSnapshot {
-                        info: Some(info.clone()),
-                        revision: self.context_revision,
-                        fresh: true,
-                    },
+        *self.context_snapshot_cache.borrow_mut() = Some((
+            Instant::now(),
+            CachedContextSnapshot {
+                session_key,
+                is_remote: self.is_remote,
+                display_messages_version: self.display_messages_version,
+                context_revision: self.context_revision,
+                message_count,
+                compaction_count,
+                compaction_summary_chars,
+                is_compacting,
+                tool_input_lens,
+                snapshot: crate::tui::ContextSnapshot {
+                    info: Some(info.clone()),
+                    revision: self.context_revision,
+                    fresh: true,
                 },
-            ));
-        }
+            },
+        ));
 
         crate::tui::ContextSnapshot {
             info: Some(info),
@@ -1616,6 +1686,28 @@ impl crate::tui::TuiState for App {
             },
             git_info: gather_git_info(),
         }
+    }
+
+    fn frame_info_widget_data(&self) -> crate::tui::info_widget::InfoWidgetData {
+        // `info_widget_data` rebuilds the entire payload from scratch and is
+        // read by several draw passes per frame (widget overlays, right fact
+        // stack, overscroll row, status notification spans). Memoize on the
+        // frame epoch `advance_command_suggestions_epoch` bumps at the top of
+        // `ui::draw`, so reads collapse within a frame but never serve data
+        // that predates a state change made before the frame began.
+        let epoch = self.command_suggestions_epoch.get();
+        if let Some(cache) = self.info_widget_data_frame_cache.borrow().as_ref()
+            && cache.epoch == epoch
+        {
+            return cache.data.clone();
+        }
+
+        let data = self.info_widget_data();
+        *self.info_widget_data_frame_cache.borrow_mut() = Some(InfoWidgetDataFrameCache {
+            epoch,
+            data: data.clone(),
+        });
+        data
     }
 
     fn workspace_mode_enabled(&self) -> bool {

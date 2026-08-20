@@ -443,6 +443,19 @@ pub trait TuiState {
     /// Get info widget data (todos, client count, etc.)
     fn info_widget_data(&self) -> info_widget::InfoWidgetData;
 
+    /// Frame-scoped memo over [`Self::info_widget_data`].
+    ///
+    /// `info_widget_data` rebuilds the full widget payload from scratch and is
+    /// read by several draw passes while composing one frame. Render paths
+    /// call this instead; implementations may serve a per-frame cached copy,
+    /// bounded by the epoch advanced in [`Self::advance_command_suggestions_epoch`]
+    /// so the memo collapses reads within a frame but never serves data from a
+    /// previous frame. Defaults to the uncached read for impls that do not
+    /// memoize.
+    fn frame_info_widget_data(&self) -> info_widget::InfoWidgetData {
+        self.info_widget_data()
+    }
+
     /// Whether the inline swarm gallery band should be shown above the chat.
     /// Active when `agents.swarm_spawn_mode = inline` and the swarm has members.
     fn inline_swarm_gallery_active(&self) -> bool {
@@ -648,6 +661,9 @@ pub trait TuiState {
             return true;
         }
         if !self.is_processing() {
+            // Uncached on purpose: the redraw scheduler consults this between
+            // frames, where a frame-scoped memo could serve stale data and
+            // miss a notification appearing in an otherwise idle session.
             let info = self.info_widget_data();
             if scheduled_notification_text(info.ambient_info.as_ref()).is_some() {
                 return true;
