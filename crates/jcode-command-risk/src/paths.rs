@@ -58,6 +58,18 @@ const SYSTEM_PATHS_PROTECTED_RECURSIVELY: &[&str] = &[
     "/var/lib", "/System", "/Library",
 ];
 
+/// Device sinks that only ever appear as redirect targets. Redirecting output
+/// to them destroys nothing, so they are exempt from the recursive `/dev`
+/// protection (writing to any other `/dev` node stays catastrophic).
+const SAFE_DEV_TARGETS: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr"];
+
+/// Whether `expanded` sits inside `ctx.working_dir` (both normalized).
+fn is_inside_working_dir(expanded: &Path, ctx: &RiskContext) -> bool {
+    ctx.working_dir
+        .as_ref()
+        .is_some_and(|cwd| expanded.starts_with(normalize(cwd)))
+}
+
 /// The set of paths this policy protects, exposed for testing and docs.
 pub struct ProtectedPaths;
 
@@ -145,8 +157,7 @@ pub fn is_catastrophic_target(path: &Path, ctx: &RiskContext) -> bool {
     // /dev/null, /dev/stdout, /dev/stderr are safe redirect targets that live
     // inside the recursively-protected /dev. Exclude them before the recursive
     // check so `> /dev/null` is not classified as catastrophic.
-    let safe_dev_targets: &[&str] = &["/dev/null", "/dev/stdout", "/dev/stderr"];
-    if safe_dev_targets.iter().any(|p| path == Path::new(p)) {
+    if SAFE_DEV_TARGETS.iter().any(|p| path == Path::new(p)) {
         return false;
     }
     if SYSTEM_PATHS_PROTECTED_RECURSIVELY
@@ -203,11 +214,7 @@ pub fn classify_target(
         // A glob inside the working directory is routine: `rm -f src/*.rs` or
         // `cat docs/*.md` are normal agent operations whose footprint stays
         // inside the project. Only escalate when we cannot bound it.
-        let inside_cwd = ctx
-            .working_dir
-            .as_ref()
-            .is_some_and(|cwd| expanded.starts_with(normalize(cwd)));
-        if !inside_cwd {
+        if !is_inside_working_dir(expanded, ctx) {
             return Some(RiskFinding {
                 level: RiskLevel::Confirm,
                 reason: "target contains a glob outside the working directory, so the \
@@ -243,11 +250,12 @@ pub fn classify_target(
         });
     }
 
-    // Raw device nodes are never a safe write target.
+    // Raw device nodes are never a safe write target — except the sink
+    // devices that only ever appear as redirect targets.
     if expanded.starts_with("/dev")
-        && !expanded.starts_with("/dev/null")
-        && !expanded.starts_with("/dev/stdout")
-        && !expanded.starts_with("/dev/stderr")
+        && !SAFE_DEV_TARGETS
+            .iter()
+            .any(|safe| expanded.starts_with(safe))
     {
         return Some(RiskFinding {
             level: RiskLevel::Catastrophic,
@@ -260,19 +268,11 @@ pub fn classify_target(
 
     // /dev/null, /dev/stdout, /dev/stderr are safe sinks: redirecting to them
     // destroys nothing. Return early so they never reach the outside-cwd check.
-    if expanded == Path::new("/dev/null")
-        || expanded == Path::new("/dev/stdout")
-        || expanded == Path::new("/dev/stderr")
-    {
+    if SAFE_DEV_TARGETS.iter().any(|p| expanded == Path::new(p)) {
         return None;
     }
 
-    let inside_cwd = ctx
-        .working_dir
-        .as_ref()
-        .is_some_and(|cwd| expanded.starts_with(normalize(cwd)));
-
-    if inside_cwd {
+    if is_inside_working_dir(expanded, ctx) {
         // The routine case: an agent tidying up its own workspace.
         return recursive.then(|| RiskFinding {
             level: RiskLevel::Low,
