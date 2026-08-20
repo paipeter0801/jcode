@@ -1317,6 +1317,7 @@ async fn login_google_flow(
                 }
                 _ => {
                     eprintln!("\nInvalid choice. Please enter 1, 2, or 3.\n");
+                    crate::logging::shutdown();
                     std::process::exit(1);
                 }
             }

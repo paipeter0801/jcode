@@ -156,6 +156,7 @@ pub async fn run_tui_client(
     tui_runtime.finish_for_run_result(&run_result, false);
 
     if let Some(code) = run_result.exit_code {
+        crate::logging::shutdown();
         std::process::exit(code);
     }
 

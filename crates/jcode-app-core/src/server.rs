@@ -1298,6 +1298,8 @@ impl Server {
                     sigterm.recv().await;
                     crate::logging::info("Server received SIGTERM, shutting down gracefully");
                     let _ = crate::registry::unregister_server(&sigterm_server_name).await;
+                    // Drain the buffered log writer before exiting.
+                    crate::logging::shutdown();
                     std::process::exit(0);
                 }
             });
@@ -1805,6 +1807,8 @@ impl Server {
                                     idle_duration / 60
                                 ));
                                 let _ = crate::registry::unregister_server(&idle_server_name).await;
+                                // Drain the buffered log writer before exiting.
+                                crate::logging::shutdown();
                                 std::process::exit(EXIT_IDLE_TIMEOUT);
                             }
                         }

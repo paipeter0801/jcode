@@ -225,6 +225,10 @@ pub(super) async fn await_reload_signal(
                 Some("no reloadable binary found".to_string()),
             );
         }
+        // Drain the buffered log writer before exiting (error() above already
+        // flushed its own line durably, but any buffered INFO/WARN lines from
+        // the reload flow would otherwise be lost).
+        crate::logging::shutdown();
         std::process::exit(42);
     }
 }

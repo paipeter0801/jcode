@@ -84,6 +84,7 @@ pub async fn run_debug_command(
                 println!("{}", output);
             } else {
                 eprintln!("Error: {}", output);
+                crate::logging::shutdown();
                 std::process::exit(1);
             }
         }
@@ -93,6 +94,7 @@ pub async fn run_debug_command(
                 .and_then(|v| v.as_str())
                 .unwrap_or("Unknown error");
             eprintln!("Error: {}", message);
+            crate::logging::shutdown();
             std::process::exit(1);
         }
         _ => {

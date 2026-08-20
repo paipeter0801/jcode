@@ -63,6 +63,8 @@ fn arm_debug_client_parent_death_signal() {
             || current_parent_pid != parent_pid
             || parent_is_orphan_adopter(current_parent_pid))
     {
+        // Drain the buffered log writer before exiting.
+        crate::logging::shutdown();
         std::process::exit(0);
     }
 }
@@ -618,6 +620,7 @@ fn resolve_resume_arg(args: &mut Args) -> Result<()> {
                         if !output::quiet_enabled() {
                             eprintln!("\nUse `jcode --resume` to list available sessions.");
                         }
+                        crate::logging::shutdown();
                         std::process::exit(1);
                     }
                 }

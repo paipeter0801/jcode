@@ -1961,6 +1961,7 @@ pub async fn run_browser(action: &str) -> Result<()> {
         other => {
             eprintln!("Unknown browser action: {}", other);
             eprintln!("Available: setup, status");
+            crate::logging::shutdown();
             std::process::exit(1);
         }
     }

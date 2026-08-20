@@ -453,7 +453,11 @@ pub fn replace_process(cmd: &mut std::process::Command) -> std::io::Error {
     #[cfg(windows)]
     {
         match spawn_replacement_process(cmd) {
-            Ok(_child) => std::process::exit(0),
+            Ok(_child) => {
+                // Drain the buffered log writer before exiting.
+                crate::logging::shutdown();
+                std::process::exit(0);
+            }
             Err(e) => e,
         }
     }

@@ -200,6 +200,8 @@ async fn shutdown_temporary_server(
     crate::transport::remove_socket(socket_path);
     crate::transport::remove_socket(debug_socket_path);
     cleanup_temporary_metadata(socket_path);
+    // Drain the buffered log writer before exiting.
+    crate::logging::shutdown();
     std::process::exit(TEMP_SERVER_EXIT_CODE);
 }
 
