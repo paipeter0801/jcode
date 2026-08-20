@@ -10,10 +10,11 @@ use chrono::Local;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 static LOGGER: Mutex<Option<Logger>> = Mutex::new(None);
@@ -177,8 +178,31 @@ fn context_prefix_for(ctx: &LogContext) -> String {
     }
 }
 
+/// Commands sent to the dedicated writer thread.
+enum LogCommand {
+    /// Append one already-formatted line. `flush_ack` is set for levels that
+    /// must be durable before the caller continues (ERROR/CRASH); the writer
+    /// flushes and acknowledges so crash evidence cannot be lost to the
+    /// buffer.
+    Write {
+        line: String,
+        flush_ack: Option<mpsc::Sender<()>>,
+    },
+}
+
+/// How long the writer thread may sit on buffered lines before flushing them
+/// even when nothing new arrives.
+const WRITER_FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+/// Batch size that triggers a flush regardless of the interval.
+const WRITER_FLUSH_EVERY_LINES: usize = 32;
+/// How long an ERROR/CRASH caller waits for its durability ack before giving
+/// up (and falling back to stderr only). Guards against a wedged writer
+/// blocking the whole process on the error path.
+const ERROR_FLUSH_ACK_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub struct Logger {
-    file: File,
+    sender: mpsc::Sender<LogCommand>,
+    writer: Option<JoinHandle<()>>,
 }
 
 fn log_dir() -> Option<PathBuf> {
@@ -200,20 +224,121 @@ impl Logger {
             .open(&path)
             .ok()?;
 
-        Some(Self { file })
+        let (sender, writer) = spawn_writer(file)?;
+        Some(Self {
+            sender,
+            writer: Some(writer),
+        })
     }
 
-    fn write(&mut self, level: &str, message: &str) {
+    #[cfg(test)]
+    fn new_with_file(file: File) -> Self {
+        let (sender, writer) = spawn_writer(file).expect("spawn jcode-log-writer");
+        Self {
+            sender,
+            writer: Some(writer),
+        }
+    }
+
+    fn write(&self, level: &str, message: &str) {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let ctx = context_prefix();
         let line = format!("[{}] [{}] {}{}\n", timestamp, level, ctx, message);
-        if let Err(err) = self.file.write_all(line.as_bytes()) {
-            eprintln!("jcode logger write failed: {err}");
-            return;
+        // ERROR/CRASH lines must reach disk before we return: they usually
+        // precede a panic or abort, which would discard anything still sitting
+        // in the writer thread's buffer.
+        if matches!(level, "ERROR" | "CRASH") {
+            let (ack, acked) = mpsc::channel();
+            match self
+                .sender
+                .send(LogCommand::Write {
+                    line,
+                    flush_ack: Some(ack),
+                }) {
+                Ok(()) => {
+                    if acked.recv_timeout(ERROR_FLUSH_ACK_TIMEOUT).is_err() {
+                        eprintln!("jcode logger flush ack timed out");
+                    }
+                }
+                Err(_) => eprintln!("jcode logger writer thread is gone"),
+            }
+        } else if let Err(err) = self.sender.send(LogCommand::Write {
+            line,
+            flush_ack: None,
+        }) {
+            eprintln!("jcode logger send failed: {err}");
         }
-        if let Err(err) = self.file.flush() {
-            eprintln!("jcode logger flush failed: {err}");
+    }
+
+    /// Close the channel and wait for the writer thread to drain every queued
+    /// line and flush. After this the logger is inert.
+    fn flush_and_join(self) {
+        let Logger { sender, writer } = self;
+        drop(sender);
+        if let Some(writer) = writer {
+            let _ = writer.join();
         }
+    }
+}
+
+/// Start the writer thread that owns the file. All log lines flow through its
+/// channel, so callers (including the TUI render thread) never touch the file
+/// or its lock; the send is the only synchronous work on their side.
+fn spawn_writer(file: File) -> Option<(mpsc::Sender<LogCommand>, JoinHandle<()>)> {
+    let (sender, receiver) = mpsc::channel::<LogCommand>();
+    let writer = std::thread::Builder::new()
+        .name("jcode-log-writer".to_string())
+        .spawn(move || writer_loop(receiver, file))
+        .ok()?;
+    Some((sender, writer))
+}
+
+fn writer_loop(receiver: mpsc::Receiver<LogCommand>, file: File) {
+    let mut writer = BufWriter::new(file);
+    let mut unflushed_lines = 0usize;
+    let mut last_flush = Instant::now();
+    loop {
+        let command = match receiver.recv_timeout(WRITER_FLUSH_INTERVAL) {
+            Ok(command) => command,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Nothing arrived; flush whatever is buffered so pending lines
+                // still become visible within WRITER_FLUSH_INTERVAL.
+                flush_writer(&mut writer);
+                unflushed_lines = 0;
+                last_flush = Instant::now();
+                continue;
+            }
+            // All senders dropped and the queue drained: flush the tail and
+            // exit. recv_timeout only reports Disconnected on an empty queue,
+            // so no queued line is skipped here.
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match command {
+            LogCommand::Write { line, flush_ack } => {
+                if let Err(err) = writer.write_all(line.as_bytes()) {
+                    eprintln!("jcode logger write failed: {err}");
+                }
+                unflushed_lines += 1;
+                if flush_ack.is_some()
+                    || unflushed_lines >= WRITER_FLUSH_EVERY_LINES
+                    || last_flush.elapsed() >= WRITER_FLUSH_INTERVAL
+                {
+                    flush_writer(&mut writer);
+                    unflushed_lines = 0;
+                    last_flush = Instant::now();
+                }
+                if let Some(ack) = flush_ack {
+                    let _ = ack.send(());
+                }
+            }
+        }
+    }
+    flush_writer(&mut writer);
+}
+
+fn flush_writer(writer: &mut BufWriter<File>) {
+    if let Err(err) = writer.flush() {
+        eprintln!("jcode logger flush failed: {err}");
     }
 }
 
@@ -240,6 +365,24 @@ pub fn init() {
             .name("jcode-log-cleanup".to_string())
             .spawn(cleanup_old_logs)
             .ok();
+    }
+}
+
+/// Drain and flush every pending log line, then stop the writer thread.
+///
+/// Log lines are buffered by the writer thread and normally flushed within a
+/// few hundred milliseconds, but that guarantee dies with the process. Call
+/// this on exit paths that bypass `main` returning (signal handlers,
+/// `std::process::exit`) so buffered INFO/WARN lines are not lost. ERROR and
+/// CRASH lines are already flushed synchronously by [`Logger::write`] before
+/// the logging call returns.
+pub fn shutdown() {
+    let mut guard = match LOGGER.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(logger) = guard.take() {
+        logger.flush_and_join();
     }
 }
 
@@ -788,5 +931,90 @@ mod tests {
         assert!(subdir.is_dir(), "subdirectories must survive");
 
         fs::remove_dir_all(&dir).ok();
+    }
+
+    mod buffered_writer_tests {
+        use super::*;
+        use std::io::Read;
+        use std::time::SystemTime;
+
+        fn temp_log_file(tag: &str) -> (std::path::PathBuf, File) {
+            let dir = std::env::temp_dir().join(format!(
+                "jcode-log-writer-test-{}-{}-{}",
+                tag,
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0),
+            ));
+            fs::create_dir_all(&dir).expect("create temp log dir");
+            let path = dir.join("jcode-test.log");
+            let file = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .expect("open temp log file");
+            (path, file)
+        }
+
+        fn read_lines(path: &std::path::Path) -> Vec<String> {
+            let mut contents = String::new();
+            File::open(path)
+                .expect("open log for reading")
+                .read_to_string(&mut contents)
+                .expect("read log");
+            contents.lines().map(str::to_string).collect()
+        }
+
+        #[test]
+        fn buffered_lines_appear_after_flush_and_join() {
+            let (path, file) = temp_log_file("drain");
+            let logger = Logger::new_with_file(file);
+            for i in 0..64 {
+                logger.write("INFO", &format!("buffered line {i}"));
+            }
+            // More than WRITER_FLUSH_EVERY_LINES lines were queued without any
+            // ERROR/CRASH flush; shutdown must drain every one of them.
+            logger.flush_and_join();
+            let lines = read_lines(&path);
+            assert_eq!(lines.len(), 64, "all queued lines must be drained");
+            assert!(lines[0].contains("[INFO] buffered line 0"));
+            assert!(lines[63].contains("[INFO] buffered line 63"));
+            fs::remove_dir_all(path.parent().expect("parent dir")).ok();
+        }
+
+        #[test]
+        fn error_level_write_is_durable_before_returning() {
+            let (path, file) = temp_log_file("error-durable");
+            let logger = Logger::new_with_file(file);
+            logger.write("INFO", "buffered before the error");
+            logger.write("ERROR", "boom");
+            // Logger::write only returns for ERROR once the writer flushed, so
+            // both the buffered INFO line and the error line are already on
+            // disk here — no shutdown, no sleep.
+            let lines = read_lines(&path);
+            assert_eq!(lines.len(), 2);
+            assert!(lines[0].contains("[INFO] buffered before the error"));
+            assert!(lines[1].contains("[ERROR] boom"));
+            logger.flush_and_join();
+            fs::remove_dir_all(path.parent().expect("parent dir")).ok();
+        }
+
+        #[test]
+        fn idle_writer_flushes_buffered_lines_within_interval() {
+            let (path, file) = temp_log_file("idle-flush");
+            let logger = Logger::new_with_file(file);
+            logger.write("INFO", "pending without an error");
+            // No ack and no shutdown: the writer's recv_timeout must fire and
+            // flush the buffered line on its own. 2.5x the interval leaves
+            // generous margin for a loaded CI machine.
+            std::thread::sleep(WRITER_FLUSH_INTERVAL + WRITER_FLUSH_INTERVAL / 2);
+            let lines = read_lines(&path);
+            assert_eq!(lines.len(), 1);
+            assert!(lines[0].contains("[INFO] pending without an error"));
+            logger.flush_and_join();
+            fs::remove_dir_all(path.parent().expect("parent dir")).ok();
+        }
     }
 }

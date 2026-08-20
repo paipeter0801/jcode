@@ -240,6 +240,13 @@ pub(crate) fn record_draw_call_attribution(sample: DrawCallAttribution) {
     if sample.total_ms < SLOW_DRAW_ATTRIBUTION_THRESHOLD_MS {
         return;
     }
+    if !perf_warn_should_log(
+        PerfWarnCategory::DrawCall,
+        sample.timestamp_ms,
+        sample.total_ms,
+    ) {
+        return;
+    }
     if let Ok(payload) = serde_json::to_string(&sample) {
         crate::logging::warn(&format!("TUI_DRAW_CALL {}", payload));
     }
@@ -396,7 +403,6 @@ pub(super) const FLICKER_NOTICE_COPY_KEY: char = 'z';
 #[derive(Default)]
 struct SlowFrameHistory {
     samples: VecDeque<SlowFrameSample>,
-    last_log_at_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -407,7 +413,11 @@ struct FlickerFrameHistory {
 }
 
 const SLOW_FRAME_HISTORY_MAX_SAMPLES: usize = 128;
-const SLOW_FRAME_LOG_INTERVAL_MS: u64 = 1_000;
+/// Minimum spacing between emitted perf-warning lines per category. Steady-state
+/// slow streaming keeps every frame above the warn thresholds, which used to
+/// flood the log with one JSON line per frame; one line per 5s per category is
+/// enough to see the trend while degradations still log immediately.
+const PERF_WARN_LOG_INTERVAL_MS: u64 = 5_000;
 const FLICKER_HISTORY_MAX_SAMPLES: usize = 256;
 const FLICKER_HISTORY_MAX_EVENTS: usize = 128;
 const FLICKER_LOG_INTERVAL_MS: u64 = 500;
@@ -433,6 +443,69 @@ fn flicker_frame_history() -> &'static Mutex<FlickerFrameHistory> {
 
 fn frame_resource_start() -> &'static Mutex<Option<FrameResourceStart>> {
     FRAME_RESOURCE_START.get_or_init(|| Mutex::new(None))
+}
+
+/// Perf-warning categories that share the [`PERF_WARN_LOG_INTERVAL_MS`] budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PerfWarnCategory {
+    SlowFrame,
+    DrawCall,
+    RenderPhases,
+}
+
+/// Per-category rate limiter for TUI perf warnings. Emits the first occurrence
+/// after a quiet period, then at most once per interval, except when the metric
+/// degrades to more than 2x the last emitted value so regressions stay visible.
+#[derive(Default)]
+struct PerfWarnLimiter {
+    last_emit_at_ms: Option<u64>,
+    last_emitted_total_ms: f64,
+}
+
+impl PerfWarnLimiter {
+    fn should_emit(&mut self, now_ms: u64, total_ms: f64) -> bool {
+        let interval_elapsed = self
+            .last_emit_at_ms
+            .is_none_or(|last| now_ms.saturating_sub(last) >= PERF_WARN_LOG_INTERVAL_MS);
+        let degraded = self
+            .last_emit_at_ms
+            .is_some_and(|_| total_ms > self.last_emitted_total_ms * 2.0);
+        if interval_elapsed || degraded {
+            self.last_emit_at_ms = Some(now_ms);
+            self.last_emitted_total_ms = total_ms;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Default)]
+struct PerfWarnLimiters {
+    slow_frame: PerfWarnLimiter,
+    draw_call: PerfWarnLimiter,
+    render_phases: PerfWarnLimiter,
+}
+
+static PERF_WARN_LIMITERS: OnceLock<Mutex<PerfWarnLimiters>> = OnceLock::new();
+
+fn perf_warn_should_log(category: PerfWarnCategory, now_ms: u64, total_ms: f64) -> bool {
+    let mut limiters = PERF_WARN_LIMITERS
+        .get_or_init(|| Mutex::new(PerfWarnLimiters::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match category {
+        PerfWarnCategory::SlowFrame => &mut limiters.slow_frame,
+        PerfWarnCategory::DrawCall => &mut limiters.draw_call,
+        PerfWarnCategory::RenderPhases => &mut limiters.render_phases,
+    }
+    .should_emit(now_ms, total_ms)
+}
+
+/// Whether the `TUI_RENDER_PHASES` warning for a frame of `total_ms` may be
+/// emitted now (rate-limited per [`PerfWarnCategory::RenderPhases`]).
+pub(super) fn should_log_render_phases(total_ms: f64) -> bool {
+    perf_warn_should_log(PerfWarnCategory::RenderPhases, wall_clock_ms(), total_ms)
 }
 
 pub(crate) fn wall_clock_ms() -> u64 {
@@ -1273,14 +1346,11 @@ pub(crate) fn record_slow_frame_sample(sample: SlowFrameSample) {
         history.samples.pop_front();
     }
 
-    let severe = sample.total_ms >= sample.threshold_ms * 2.0;
-    let should_log = severe
-        || history
-            .last_log_at_ms
-            .map(|last| sample.timestamp_ms.saturating_sub(last) >= SLOW_FRAME_LOG_INTERVAL_MS)
-            .unwrap_or(true);
-    if should_log {
-        history.last_log_at_ms = Some(sample.timestamp_ms);
+    if perf_warn_should_log(
+        PerfWarnCategory::SlowFrame,
+        sample.timestamp_ms,
+        sample.total_ms,
+    ) {
         if let Ok(payload) = serde_json::to_string(&sample) {
             crate::logging::warn(&format!("TUI_SLOW_FRAME {}", payload));
         } else {
@@ -1340,9 +1410,18 @@ pub(crate) fn clear_slow_frame_history_for_tests() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     history.samples.clear();
-    history.last_log_at_ms = None;
+    clear_perf_warn_limiters_for_tests();
     reset_frame_perf_stats();
     set_last_chat_scrollbar_visible(false);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_perf_warn_limiters_for_tests() {
+    let mut limiters = PERF_WARN_LIMITERS
+        .get_or_init(|| Mutex::new(PerfWarnLimiters::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *limiters = PerfWarnLimiters::default();
 }
 
 #[cfg(test)]
@@ -1412,6 +1491,33 @@ mod draw_call_tests {
         let payload = debug_draw_call_history(DRAW_CALL_HISTORY_MAX_SAMPLES);
         assert_eq!(payload["buffered_samples"], DRAW_CALL_HISTORY_MAX_SAMPLES);
         clear_draw_call_history();
+    }
+
+    #[test]
+    fn perf_warn_limiter_rate_limits_and_escalates_on_degradation() {
+        let mut limiter = PerfWarnLimiter::default();
+        // The first occurrence after a quiet period always logs.
+        assert!(limiter.should_emit(10_000, 50.0));
+        // Similar values inside the 5s window are suppressed.
+        assert!(!limiter.should_emit(12_000, 60.0));
+        assert!(!limiter.should_emit(14_999, 60.0));
+        // Once the interval has elapsed the steady-state heartbeat logs again.
+        assert!(limiter.should_emit(15_000, 60.0));
+        // A metric that degrades past 2x the last emitted value logs
+        // immediately, even well inside the window.
+        assert!(!limiter.should_emit(15_100, 100.0));
+        assert!(limiter.should_emit(15_200, 130.0));
+    }
+
+    #[test]
+    fn perf_warn_categories_limit_independently() {
+        clear_perf_warn_limiters_for_tests();
+        assert!(perf_warn_should_log(PerfWarnCategory::DrawCall, 1_000, 50.0));
+        assert!(!perf_warn_should_log(PerfWarnCategory::DrawCall, 2_000, 50.0));
+        // A different category has its own budget for the same window.
+        assert!(perf_warn_should_log(PerfWarnCategory::SlowFrame, 2_000, 50.0));
+        assert!(perf_warn_should_log(PerfWarnCategory::RenderPhases, 2_000, 50.0));
+        clear_perf_warn_limiters_for_tests();
     }
 
     #[test]

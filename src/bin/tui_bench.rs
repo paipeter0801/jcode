@@ -1759,5 +1759,8 @@ fn main() -> Result<()> {
         }
     }
 
+    // Flush the buffered log writer so profile output isn't truncated.
+    jcode::logging::shutdown();
+
     Ok(())
 }

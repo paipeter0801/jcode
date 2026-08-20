@@ -616,6 +616,10 @@ fn handle_termination_signal(sig: i32) -> ! {
         print_session_resume_hint(&session_id);
     }
 
+    // process::exit skips main's return path, so drain the buffered log writer
+    // here or the last few hundred milliseconds of log lines are lost.
+    crate::logging::shutdown();
+
     std::process::exit(128 + sig);
 }
 

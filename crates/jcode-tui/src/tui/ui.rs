@@ -3427,7 +3427,7 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
 
     // Draw info widget overlays (skip during idle animation - they look out of place)
     let widget_data_start = Instant::now();
-    let widget_data = app.info_widget_data();
+    let widget_data = app.frame_info_widget_data();
     let widget_data_elapsed = widget_data_start.elapsed();
     let mut widget_render_ms: Option<f32> = None;
     let mut placements: Vec<info_widget::WidgetPlacement> = Vec::new();
@@ -3543,7 +3543,9 @@ fn draw_inner(frame: &mut Frame, app: &dyn TuiState) {
     );
 
     let frame_elapsed = total_start.elapsed();
-    if frame_elapsed >= Duration::from_millis(250) {
+    if frame_elapsed >= Duration::from_millis(250)
+        && frame_metrics::should_log_render_phases(frame_elapsed.as_secs_f64() * 1000.0)
+    {
         crate::logging::warn(&format!(
             "TUI_RENDER_PHASES prepare={}ms messages={}ms chrome={}ms widget_data={}ms widget_render={}ms final={}ms total={}ms",
             prep_elapsed.as_millis(),

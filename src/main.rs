@@ -136,7 +136,11 @@ fn run_main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    runtime.block_on(async { jcode::run().await })
+    let result = runtime.block_on(async { jcode::run().await });
+    // Drain the buffered log writer so the tail of the session's log lines is
+    // not lost when the process exits.
+    jcode::logging::shutdown();
+    result
 }
 
 /// True when invoked as `jcode setup-hotkey --listen-macos-hotkey`.
