@@ -28,6 +28,9 @@ pub enum LogLevel {
     Warn,
     Error,
     Debug,
+    Auth,
+    Tool,
+    Crash,
 }
 
 impl LogLevel {
@@ -37,11 +40,21 @@ impl LogLevel {
             Self::Warn => "WARN",
             Self::Error => "ERROR",
             Self::Debug => "DEBUG",
+            Self::Auth => "AUTH",
+            Self::Tool => "TOOL",
+            Self::Crash => "CRASH",
         }
     }
 
     fn is_enabled(self) -> bool {
         !matches!(self, Self::Debug) || std::env::var("JCODE_TRACE").is_ok()
+    }
+
+    /// Whether a line at this level must be flushed (and ack'd) by the writer
+    /// thread before `write` returns. ERROR and CRASH usually precede a panic
+    /// or abort that would discard anything still sitting in the buffer.
+    fn needs_durable_flush(self) -> bool {
+        matches!(self, Self::Error | Self::Crash)
     }
 }
 
@@ -240,14 +253,14 @@ impl Logger {
         }
     }
 
-    fn write(&self, level: &str, message: &str) {
+    fn write(&self, level: LogLevel, message: &str) {
         let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let ctx = context_prefix();
-        let line = format!("[{}] [{}] {}{}\n", timestamp, level, ctx, message);
-        // ERROR/CRASH lines must reach disk before we return: they usually
-        // precede a panic or abort, which would discard anything still sitting
-        // in the writer thread's buffer.
-        if matches!(level, "ERROR" | "CRASH") {
+        let line = format!("[{}] [{}] {}{}\n", timestamp, level.as_str(), ctx, message);
+        // Levels that need a durable flush must reach disk before we return:
+        // they usually precede a panic or abort, which would discard anything
+        // still sitting in the writer thread's buffer.
+        if level.needs_durable_flush() {
             let (ack, acked) = mpsc::channel();
             match self
                 .sender
@@ -394,7 +407,7 @@ pub fn shutdown() {
 pub fn info(message: &str) {
     if let Ok(mut guard) = LOGGER.lock() {
         if let Some(logger) = guard.as_mut() {
-            logger.write("INFO", message);
+            logger.write(LogLevel::Info, message);
         }
     }
 }
@@ -407,7 +420,7 @@ pub fn info(message: &str) {
 pub fn error(message: &str) {
     if let Ok(mut guard) = LOGGER.lock() {
         if let Some(logger) = guard.as_mut() {
-            logger.write("ERROR", message);
+            logger.write(LogLevel::Error, message);
         }
     }
 }
@@ -420,7 +433,7 @@ pub fn error(message: &str) {
 pub fn warn(message: &str) {
     if let Ok(mut guard) = LOGGER.lock() {
         if let Some(logger) = guard.as_mut() {
-            logger.write("WARN", message);
+            logger.write(LogLevel::Warn, message);
         }
     }
 }
@@ -446,7 +459,7 @@ pub fn debug(message: &str) {
     if std::env::var("JCODE_TRACE").is_ok() {
         if let Ok(mut guard) = LOGGER.lock() {
             if let Some(logger) = guard.as_mut() {
-                logger.write("DEBUG", message);
+                logger.write(LogLevel::Debug, message);
             }
         }
     }
@@ -562,7 +575,7 @@ fn write_level(level: LogLevel, message: &str) {
     if let Ok(mut guard) = LOGGER.lock()
         && let Some(logger) = guard.as_mut()
     {
-        logger.write(level.as_str(), message);
+        logger.write(level, message);
     }
 }
 
@@ -658,7 +671,7 @@ pub fn auth_event(event: &str, provider: &str, fields: &[(&str, &str)]) {
     if let Ok(mut guard) = LOGGER.lock()
         && let Some(logger) = guard.as_mut()
     {
-        logger.write("AUTH", &msg);
+        logger.write(LogLevel::Auth, &msg);
     }
 }
 
@@ -676,7 +689,7 @@ pub fn tool_call(name: &str, input: &str, output: &str) {
     );
     if let Ok(mut guard) = LOGGER.lock() {
         if let Some(logger) = guard.as_mut() {
-            logger.write("TOOL", &msg);
+            logger.write(LogLevel::Tool, &msg);
         }
     }
 }
@@ -690,7 +703,7 @@ pub fn crash(error: &str, context: &str) {
     let msg = format!("CRASH: {} | Context: {}", error, context);
     if let Ok(mut guard) = LOGGER.lock() {
         if let Some(logger) = guard.as_mut() {
-            logger.write("CRASH", &msg);
+            logger.write(LogLevel::Crash, &msg);
         }
     }
 }
@@ -972,7 +985,7 @@ mod tests {
             let (path, file) = temp_log_file("drain");
             let logger = Logger::new_with_file(file);
             for i in 0..64 {
-                logger.write("INFO", &format!("buffered line {i}"));
+                logger.write(LogLevel::Info, &format!("buffered line {i}"));
             }
             // More than WRITER_FLUSH_EVERY_LINES lines were queued without any
             // ERROR/CRASH flush; shutdown must drain every one of them.
@@ -988,8 +1001,8 @@ mod tests {
         fn error_level_write_is_durable_before_returning() {
             let (path, file) = temp_log_file("error-durable");
             let logger = Logger::new_with_file(file);
-            logger.write("INFO", "buffered before the error");
-            logger.write("ERROR", "boom");
+            logger.write(LogLevel::Info, "buffered before the error");
+            logger.write(LogLevel::Error, "boom");
             // Logger::write only returns for ERROR once the writer flushed, so
             // both the buffered INFO line and the error line are already on
             // disk here — no shutdown, no sleep.
@@ -1005,7 +1018,7 @@ mod tests {
         fn idle_writer_flushes_buffered_lines_within_interval() {
             let (path, file) = temp_log_file("idle-flush");
             let logger = Logger::new_with_file(file);
-            logger.write("INFO", "pending without an error");
+            logger.write(LogLevel::Info, "pending without an error");
             // No ack and no shutdown: the writer's recv_timeout must fire and
             // flush the buffered line on its own. 2.5x the interval leaves
             // generous margin for a loaded CI machine.
