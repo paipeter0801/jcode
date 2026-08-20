@@ -339,6 +339,73 @@ opt-level = 3
 [profile.release.package."jcode-fuzzy"]
 opt-level = 3
 
+# Keep jcode's own TUI hot-path crates optimized even in dev/selfdev builds.
+#
+# The per-frame pipeline lives in first-party code: info_widget_data /
+# context_snapshot (jcode-tui), message + markdown re-layout
+# (jcode-tui-messages / jcode-tui-markdown), and style resolution
+# (jcode-tui-style / jcode-tui-core / jcode-tui-render). Third-party render
+# crates below are already pinned to opt-level = 3, but at opt-level = 0 the
+# first-party phases between them dominated TUI_RENDER_PHASES: live selfdev
+# sessions measured widget_data=100-400ms and total frames of 300-800ms
+# (vs the 40ms slow-frame threshold) while a session was Thinking, which
+# saturated a core and made the whole harness feel sluggish. These crates
+# change less often than the crates under active iteration, so pinning them
+# costs a slower recompile only when the TUI stack itself is edited.
+[profile.dev.package."jcode-tui"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui"]
+opt-level = 3
+
+[profile.test.package."jcode-tui"]
+opt-level = 3
+
+[profile.dev.package."jcode-tui-messages"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui-messages"]
+opt-level = 3
+
+[profile.test.package."jcode-tui-messages"]
+opt-level = 3
+
+[profile.dev.package."jcode-tui-markdown"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui-markdown"]
+opt-level = 3
+
+[profile.test.package."jcode-tui-markdown"]
+opt-level = 3
+
+[profile.dev.package."jcode-tui-core"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui-core"]
+opt-level = 3
+
+[profile.test.package."jcode-tui-core"]
+opt-level = 3
+
+[profile.dev.package."jcode-tui-render"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui-render"]
+opt-level = 3
+
+[profile.test.package."jcode-tui-render"]
+opt-level = 3
+
+[profile.dev.package."jcode-tui-style"]
+opt-level = 3
+
+[profile.selfdev.package."jcode-tui-style"]
+opt-level = 3
+
+[profile.test.package."jcode-tui-style"]
+opt-level = 3
+
 # Keep the terminal render stack optimized even in dev/selfdev/test builds.
 #
 # Every TUI frame walks ratatui buffers cell-by-cell and re-measures visible
